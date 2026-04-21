@@ -1,7 +1,7 @@
 use std::{ffi::OsString, io::{Error, ErrorKind}, os::windows::ffi::{OsStrExt, OsStringExt}, path::Path};
 
 use rustc_hash::FxHashSet;
-use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::OpenWindowStationW, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
+use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, GetLengthSid, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::OpenWindowStationW, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
 
 use crate::{PandoraChild, PandoraCommand, PandoraSandbox, spawner::SpawnContext, windows::windows_spawn};
 
@@ -11,9 +11,41 @@ pub fn spawn(command: PandoraCommand, sandbox: PandoraSandbox, context: &mut Spa
         unsafe { FreeSid(app_container_sid) };
     }
 
-    if sandbox.grant_winsta_writeattributes {
-        if let Err(err) = add_writeattributes_to_winsta(&app_container_sid) {
-            log::error!("Unable to set WINSTA_WRITEATTRIBUTES: {err}");
+    let added_winsta_writeattributes = if sandbox.grant_winsta_writeattributes {
+        match add_writeattributes_to_winsta(&app_container_sid) {
+            Ok(()) => true,
+            Err(err) => {
+                log::error!("Unable to set WINSTA_WRITEATTRIBUTES: {err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    scopeguard::defer! {
+        if added_winsta_writeattributes {
+            // Copy the SID so we can outlive the outer FreeSid defer.
+            let sid_len = unsafe { GetLengthSid(app_container_sid) } as usize;
+            let mut sid_buf = vec![0u8; sid_len];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    app_container_sid.0 as *const u8,
+                    sid_buf.as_mut_ptr(),
+                    sid_len,
+                );
+            }
+            std::thread::spawn(move || {
+                // Leaving the ACE permanently breaks other AppContainer apps (see #415),
+                // but it must stay long enough for the child's user32 to cache
+                // WINSTA_WRITEATTRIBUTES on its winsta0 handle (needed for ClipCursor / SetCursorPos / etc).
+                // TODO: replace with a deterministic wait.
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let psid = PSID(sid_buf.as_ptr() as *mut _);
+                if let Err(err) = remove_writeattributes_from_winsta(&psid) {
+                    log::error!("Unable to remove WINSTA_WRITEATTRIBUTES after spawn: {err}");
+                }
+                drop(sid_buf);
+            });
         }
     }
 
@@ -223,6 +255,77 @@ fn add_writeattributes_to_winsta(app_container: &PSID) -> std::io::Result<()> {
     let mut ea = EXPLICIT_ACCESS_W::default();
     ea.grfAccessMode = GRANT_ACCESS;
     ea.grfAccessPermissions = WINSTA_WRITEATTRIBUTES as u32; // Allows use of ClipCursor / SetCursorPos / etc.
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
+    ea.Trustee.pMultipleTrustee = std::ptr::null_mut();
+    ea.Trustee.ptstrName = windows::core::PWSTR(app_container.0 as *mut u16);
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
+
+    let mut new_acl = std::ptr::null_mut();
+    let err = unsafe {
+        SetEntriesInAclW(Some(&[ea]), Some(old_acl), &mut new_acl)
+    };
+    if new_acl.is_null() {
+        return Err(Error::new(ErrorKind::Other, "new acl was null"));
+    }
+    scopeguard::defer! {
+        unsafe { LocalFree(Some(windows::Win32::Foundation::HLOCAL(new_acl as *mut _))) };
+    }
+    if err != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(err.0)).into());
+    }
+
+    match acl_eq(old_acl, new_acl) {
+        Ok(true) => {
+            return Ok(())
+        },
+        Ok(false) => {},
+        Err(err) => {
+            log::error!("Error comparing ACL for winsta0, updating acl anyways: {err}");
+        },
+    }
+
+    let err = unsafe {
+        SetSecurityInfo(
+            HANDLE(winsta.0),
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new_acl),
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(err.0)).into());
+    }
+
+    Ok(())
+}
+
+fn remove_writeattributes_from_winsta(app_container: &PSID) -> std::io::Result<()> {
+    let winsta = unsafe { OpenWindowStationW(windows::core::w!("winsta0"), false, (READ_CONTROL | WRITE_DAC).0) }?;
+    let mut old_acl = std::ptr::null_mut();
+    let err = unsafe {
+        GetSecurityInfo(
+            HANDLE(winsta.0),
+            SE_WINDOW_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_acl),
+            None,
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(windows::core::Error::from_hresult(HRESULT::from_win32(err.0)).into());
+    }
+
+    let mut ea = EXPLICIT_ACCESS_W::default();
+    ea.grfAccessMode = REVOKE_ACCESS;
+    ea.grfAccessPermissions = WINSTA_WRITEATTRIBUTES as u32;
     ea.grfInheritance = NO_INHERITANCE;
     ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
     ea.Trustee.pMultipleTrustee = std::ptr::null_mut();
