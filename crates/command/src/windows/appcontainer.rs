@@ -1,7 +1,7 @@
 use std::{ffi::OsString, io::{Error, ErrorKind}, os::windows::ffi::{OsStrExt, OsStringExt}, path::Path};
 
 use rustc_hash::FxHashSet;
-use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::OpenWindowStationW, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
+use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinBuiltinAnyPackageSid, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::OpenWindowStationW, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
 
 use crate::{PandoraChild, PandoraCommand, PandoraSandbox, spawner::SpawnContext, windows::windows_spawn};
 
@@ -12,7 +12,7 @@ pub fn spawn(command: PandoraCommand, sandbox: PandoraSandbox, context: &mut Spa
     }
 
     if sandbox.grant_winsta_writeattributes {
-        if let Err(err) = add_writeattributes_to_winsta(&app_container_sid) {
+        if let Err(err) = add_writeattributes_to_winsta() {
             log::error!("Unable to set WINSTA_WRITEATTRIBUTES: {err}");
         }
     }
@@ -201,7 +201,23 @@ enum PermissionType {
     Read,
 }
 
-fn add_writeattributes_to_winsta(app_container: &PSID) -> std::io::Result<()> {
+fn build_well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> std::io::Result<Vec<u8>> {
+    let mut sid_size = 0;
+    let result = unsafe { CreateWellKnownSid(kind, None, None, &mut sid_size) };
+    if result != Err(windows::core::Error::from_hresult(HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0))) {
+        result?;
+    }
+    let mut sid_buf = vec![0u8; sid_size as usize];
+    unsafe { CreateWellKnownSid(kind, None, Some(PSID(sid_buf.as_mut_ptr() as *mut _)), &mut sid_size)? };
+    Ok(sid_buf)
+}
+
+fn add_writeattributes_to_winsta() -> std::io::Result<()> {
+    // Grant WINSTA_WRITEATTRIBUTES on package-side (ALL APPLICATION PACKAGES) instead of per-AppContainer SID
+    // will fix issues where adding a per-AppContainer ACE to winsta0 breaks other AppContainer apps (issue #415).
+    // It's not clear why that happens, but granting to a universal, well-known SID may avoid whatever pattern triggers that.
+    let all_pkg_sid_buf = build_well_known_sid(WinBuiltinAnyPackageSid)?;
+
     let winsta = unsafe { OpenWindowStationW(windows::core::w!("winsta0"), false, (READ_CONTROL | WRITE_DAC).0) }?;
     let mut old_acl = std::ptr::null_mut();
     let err = unsafe {
@@ -226,7 +242,7 @@ fn add_writeattributes_to_winsta(app_container: &PSID) -> std::io::Result<()> {
     ea.grfInheritance = NO_INHERITANCE;
     ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
     ea.Trustee.pMultipleTrustee = std::ptr::null_mut();
-    ea.Trustee.ptstrName = windows::core::PWSTR(app_container.0 as *mut u16);
+    ea.Trustee.ptstrName = windows::core::PWSTR(all_pkg_sid_buf.as_ptr() as *mut u16);
     ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     ea.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
 
