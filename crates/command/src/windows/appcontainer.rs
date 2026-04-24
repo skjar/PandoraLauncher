@@ -1,20 +1,16 @@
 use std::{ffi::OsString, io::{Error, ErrorKind}, os::windows::ffi::{OsStrExt, OsStringExt}, path::Path};
 
 use rustc_hash::FxHashSet;
-use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetAce, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::OpenWindowStationW, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
+use windows::{Win32::{Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, GetLastError, HANDLE, LocalFree}, Security::{ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, GetSecurityInfo, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, SE_WINDOW_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_GROUP, TRUSTEE_IS_SID}, CONTAINER_INHERIT_ACE, CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, DeriveCapabilitySidsFromName, FreeSid, GetAce, GetLengthSid, InitializeSecurityDescriptor, Isolation::{CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName}, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SetFileSecurityW, SetSecurityDescriptorDacl, WELL_KNOWN_SID_TYPE, WinCapabilityInternetClientServerSid, WinCapabilityInternetClientSid, WinCapabilityPrivateNetworkClientServerSid}, Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TRAVERSE, READ_CONTROL, WRITE_DAC}, System::{StationsAndDesktops::{CloseWindowStation, OpenWindowStationW}, SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION}, Threading::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, UpdateProcThreadAttribute}}, UI::WindowsAndMessaging::WINSTA_WRITEATTRIBUTES}, core::{HRESULT, PCWSTR, PWSTR}};
 
 use crate::{PandoraChild, PandoraCommand, PandoraSandbox, spawner::SpawnContext, windows::windows_spawn};
+
+const WINSTA_WRITEATTRIBUTES_CAPABILITY_NAME: &str = "pandoraLauncherWinstaWriteAttributes";
 
 pub fn spawn(command: PandoraCommand, sandbox: PandoraSandbox, context: &mut SpawnContext) -> std::io::Result<PandoraChild> {
     let app_container_sid = create_app_container(&sandbox)?;
     scopeguard::defer! {
         unsafe { FreeSid(app_container_sid) };
-    }
-
-    if sandbox.grant_winsta_writeattributes {
-        if let Err(err) = add_writeattributes_to_winsta(&app_container_sid) {
-            log::error!("Unable to set WINSTA_WRITEATTRIBUTES: {err}");
-        }
     }
 
     let mut lpsize = 0;
@@ -35,6 +31,13 @@ pub fn spawn(command: PandoraCommand, sandbox: PandoraSandbox, context: &mut Spa
         owned_capabilities.push(OwnedCapability::new(WinCapabilityInternetClientSid)?);
         owned_capabilities.push(OwnedCapability::new(WinCapabilityInternetClientServerSid)?);
         owned_capabilities.push(OwnedCapability::new(WinCapabilityPrivateNetworkClientServerSid)?);
+    }
+    if sandbox.grant_winsta_writeattributes {
+        let mut capability = OwnedCapability::from_capability_name(WINSTA_WRITEATTRIBUTES_CAPABILITY_NAME)?;
+        if let Err(err) = add_writeattributes_to_winsta(capability.as_psid()) {
+            log::error!("Unable to set WINSTA_WRITEATTRIBUTES: {err}");
+        }
+        owned_capabilities.push(capability);
     }
 
     let mut capabilities = owned_capabilities.iter_mut().map(|cap| {
@@ -166,9 +169,60 @@ impl OwnedCapability {
         })
     }
 
+    pub fn from_capability_name(name: &str) -> std::io::Result<Self> {
+        let encoded_name = name.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let mut capability_group_sids = std::ptr::null_mut();
+        let mut capability_group_sid_count = 0;
+        let mut capability_sids = std::ptr::null_mut();
+        let mut capability_sid_count = 0;
+
+        unsafe {
+            DeriveCapabilitySidsFromName(
+                PCWSTR(encoded_name.as_ptr()),
+                &mut capability_group_sids,
+                &mut capability_group_sid_count,
+                &mut capability_sids,
+                &mut capability_sid_count,
+            )
+        }?;
+
+        if capability_sids.is_null() || capability_sid_count == 0 {
+            free_sid_array(capability_group_sids, capability_group_sid_count);
+            free_sid_array(capability_sids, capability_sid_count);
+            return Err(Error::new(ErrorKind::Other, "DeriveCapabilitySidsFromName returned no capability sid"));
+        }
+
+        let capability_sid = unsafe { *capability_sids };
+        let capability_sid_size = unsafe { GetLengthSid(capability_sid) };
+        let mut sid_alloc = vec![0; capability_sid_size as usize];
+        unsafe { CopySid(capability_sid_size, PSID(sid_alloc.as_mut_ptr() as *mut _), capability_sid)? };
+
+        free_sid_array(capability_group_sids, capability_group_sid_count);
+        free_sid_array(capability_sids, capability_sid_count);
+
+        Ok(Self {
+            sid_alloc
+        })
+    }
+
     pub fn as_psid(&mut self) -> PSID {
         PSID(self.sid_alloc.as_mut_ptr() as *mut _)
     }
+}
+
+fn free_sid_array(sids: *mut PSID, sid_count: u32) {
+    if sids.is_null() {
+        return;
+    }
+
+    for i in 0..sid_count as usize {
+        let sid = unsafe { *sids.add(i) };
+        if !sid.is_invalid() {
+            unsafe { LocalFree(Some(windows::Win32::Foundation::HLOCAL(sid.0 as *mut _))) };
+        }
+    }
+
+    unsafe { LocalFree(Some(windows::Win32::Foundation::HLOCAL(sids as *mut _))) };
 }
 
 fn create_app_container(sandbox: &PandoraSandbox) -> windows::core::Result<PSID> {
@@ -201,8 +255,14 @@ enum PermissionType {
     Read,
 }
 
-fn add_writeattributes_to_winsta(app_container: &PSID) -> std::io::Result<()> {
+fn add_writeattributes_to_winsta(capability: PSID) -> std::io::Result<()> {
     let winsta = unsafe { OpenWindowStationW(windows::core::w!("winsta0"), false, (READ_CONTROL | WRITE_DAC).0) }?;
+    scopeguard::defer! {
+        unsafe {
+            _ = CloseWindowStation(winsta);
+        }
+    }
+
     let mut old_acl = std::ptr::null_mut();
     let err = unsafe {
         GetSecurityInfo(
@@ -226,7 +286,7 @@ fn add_writeattributes_to_winsta(app_container: &PSID) -> std::io::Result<()> {
     ea.grfInheritance = NO_INHERITANCE;
     ea.Trustee.MultipleTrusteeOperation = NO_MULTIPLE_TRUSTEE;
     ea.Trustee.pMultipleTrustee = std::ptr::null_mut();
-    ea.Trustee.ptstrName = windows::core::PWSTR(app_container.0 as *mut u16);
+    ea.Trustee.ptstrName = windows::core::PWSTR(capability.0 as *mut u16);
     ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     ea.Trustee.TrusteeType = TRUSTEE_IS_GROUP;
 
